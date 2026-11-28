@@ -229,7 +229,7 @@ test('個人席：確認直前の他者予約と並行更新を検査し、取�
   const today='2026-10-20',now=()=>new Date(today+'T00:00:00Z');
   const store=createMeetingState({rooms:officeRooms,now});store.reset();
   const recommend=(request,bookings,date)=>recommendOfficeRooms(request,bookings,date,{includeSeeded:false});
-  const activity={type:'desk',title:'Desk work',date:today,time:'09:00',window_start:null,window_end:null,duration:60,people:1,features:['area_connect','window','quiet','avoid_hot'],participants:[],existing_id:null,unclear:[]};
+  const activity={type:'desk',title:'Desk work',date:today,time:'09:00',window_start:null,window_end:null,duration:60,people:1,features:['area_connect','window','avoid_hot'],participants:[],existing_id:null,unclear:[]};
   const result=await allocateDayPlan({activities:[activity],questions:[]},[],today,recommend);
   const id=store.savePlan(result),proposal=result.proposals[0],seat=proposal.candidates[0];
   const data={title:'Other booking',date:today,time:'09:00',duration:60,people:1,space_id:seat.id,booked_by:'Other',assigned_to:'other',features:['avoid_hot']};
