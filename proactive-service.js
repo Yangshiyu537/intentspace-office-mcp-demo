@@ -4,13 +4,15 @@ import { HttpError, json, readJson } from './http-utils.js';
 import { allocateDayPlan, assertToday, clock, minutes, validateDayPlan } from './day-plan.js';
 import { calendarProposal } from './calendar-service.js';
 import { withMcpClient } from './mcp-client.js';
+import { readApiKey } from './llm.js';
+import { DEFAULT_MODEL, DEMO_AI_MODEL } from './session.js';
 
 const prefix = '/api/office/proactive';
-const arrivalInput = z.object({
-  event_id:z.string().uuid(), employee_id:z.literal('A'), direction:z.literal('enter'),
-  locale:z.enum(['ja','en']).default('ja')
-}).strict();
 const localeInput=z.object({locale:z.enum(['ja','en']).default('ja')}).strict();
+const analysisInput = localeInput.extend({model:z.string().regex(/^gpt-[a-zA-Z0-9.-]{1,90}$/).optional()});
+const arrivalInput = analysisInput.extend({
+  event_id:z.string().uuid(), employee_id:z.literal('A'), direction:z.literal('enter'),
+});
 const confirmInput = z.object({
   plan_id:z.string().uuid(), proposal_id:z.string().uuid(), space_id:z.string().min(1).max(100), confirmed:z.literal(true)
 }).strict();
@@ -237,7 +239,7 @@ export function createProactiveService({workspace, google, modelConfig, dataset,
     return {...metadata,status:'ready',arrival,plan_id:run.planId,cards,more_events:run.moreEvents};
   }
 
-  async function analyze(run, snapshot, locale, checkedEvents) {
+  async function analyze(run, snapshot, locale, requestModelConfig, checkedEvents) {
     const checkCurrent = () => {
       if (current(workspace.snapshot()) !== run || workspace.currentRevision() !== snapshot.revision)
         throw new HttpError(409,'state_changed');
@@ -248,7 +250,7 @@ export function createProactiveService({workspace, google, modelConfig, dataset,
     const eligible = relevantEvents(events,run);
     const pending = eligible.slice(0,12);
     const interpreted = await analyzeEvents({
-      events,pending,snapshot,source:run.source,date:run.date,locale,dataset,calendarAgent,modelConfig,recommend,checkCurrent,signal,
+      events,pending,snapshot,source:run.source,date:run.date,locale,dataset,calendarAgent,modelConfig:requestModelConfig,recommend,checkCurrent,signal,
       privateGoogle:stored,automatic:checkedEvents !== undefined,googleAi:run.googleAi
     });
     const proposals = [], cards = [];
@@ -286,7 +288,7 @@ export function createProactiveService({workspace, google, modelConfig, dataset,
     run.status = 'ready';
   }
 
-  function receiveArrival(input,googleAi) {
+  function receiveArrival(input,googleAi,requestModelConfig) {
     const snapshot = workspace.snapshot();
     const prior = active?.eventId===input.event_id?active:runs.get(input.event_id);
     if (prior && prior.reset === snapshot.reset_generation) return;
@@ -300,11 +302,11 @@ export function createProactiveService({workspace, google, modelConfig, dataset,
     active = run;
     runs.set(input.event_id,run);
     if (runs.size > 30) runs.delete(runs.keys().next().value);
-    return startAnalysis(run,next,input.locale);
+    return startAnalysis(run,next,input.locale,requestModelConfig);
   }
 
-  function startAnalysis(run,snapshot,locale,checkedEvents) {
-    const task=analyze(run,snapshot,locale,checkedEvents).catch(error => {
+  function startAnalysis(run,snapshot,locale,requestModelConfig,checkedEvents) {
+    const task=analyze(run,snapshot,locale,requestModelConfig,checkedEvents).catch(error => {
       run.status = 'error';
       run.error = error instanceof HttpError ? error.message : error.name === 'TimeoutError' ? 'agent_timeout' : 'arrival_unavailable';
     });
@@ -312,7 +314,7 @@ export function createProactiveService({workspace, google, modelConfig, dataset,
     void task;
   }
 
-  async function checkCalendar(locale, signal, googleAi) {
+  async function checkCalendar(locale, signal, googleAi, requestModelConfig) {
     const snapshot = workspace.snapshot(), previous = current(snapshot);
     if (previous?.source !== 'google' || previous.status !== 'ready' || !google.status().connected) return false;
     const events = await calendar(previous.date,'google',AbortSignal.any([signal,AbortSignal.timeout(15000)]),googleAi);
@@ -324,7 +326,7 @@ export function createProactiveService({workspace, google, modelConfig, dataset,
 
     const run = {...previous,status:'analyzing',googleAi};
     active = run;
-    await startAnalysis(run,snapshot,locale,events);
+    await startAnalysis(run,snapshot,locale,requestModelConfig,events);
     return true;
   }
 
@@ -348,28 +350,32 @@ export function createProactiveService({workspace, google, modelConfig, dataset,
     if (url.pathname === prefix+'/next-calendar' && request.method === 'GET') return nextSchedule(request);
     if (url.pathname === prefix+'/calendar')return editCalendar(request,url);
     if (request.method !== 'POST') throw new HttpError(405,'method');
-    const googleAi=stored && request.headers.get('x-intentspace-key-source')==='demo';
+    const useDemo = request.headers.get('x-intentspace-key-source') === 'demo';
+    const googleAi = useDemo || request.headers.has('authorization');
+    const configFor = model => googleAi
+      ? () => ({key:readApiKey(request),model:useDemo ? DEMO_AI_MODEL : model ?? DEFAULT_MODEL})
+      : modelConfig;
     if (url.pathname === prefix+'/arrival') {
       const input = arrivalInput.safeParse(await readJson(request,1800));
       if (!input.success) throw new HttpError(400,'arrival_invalid');
-      await receiveArrival(input.data,googleAi);
+      await receiveArrival(input.data,googleAi,configFor(input.data.model));
       return json(view(),202);
     }
     if (url.pathname === prefix+'/check-calendar') {
-      const input = localeInput.safeParse(await readJson(request,500));
+      const input = analysisInput.safeParse(await readJson(request,500));
       if (!input.success) throw new HttpError(400,'arrival_invalid');
-      const changed = await checkCalendar(input.data.locale,request.signal,googleAi);
+      const changed = await checkCalendar(input.data.locale,request.signal,googleAi,configFor(input.data.model));
       return json(view(),changed ? 202 : 200);
     }
     if (url.pathname === prefix+'/refresh') {
-      const input=localeInput.safeParse(await readJson(request,500));
+      const input=analysisInput.safeParse(await readJson(request,500));
       if(!input.success)throw new HttpError(400,'arrival_invalid');
       const snapshot=workspace.snapshot(),previous=current(snapshot);
       if(previous?.source!=='google'||!['ready','error','expired'].includes(previous.status))
         throw new HttpError(409,'arrival_changed');
       const run={...previous,status:'analyzing',error:undefined,googleAi};
       active=run;
-      await startAnalysis(run,snapshot,input.data.locale);
+      await startAnalysis(run,snapshot,input.data.locale,configFor(input.data.model));
       return json(view(),202);
     }
     if (url.pathname === prefix+'/confirm') {

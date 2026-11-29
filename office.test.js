@@ -2847,7 +2847,8 @@ function arrivalHarness({google=createGoogleCalendar({}),calendarAgent,modelConf
   const handler=createOfficeService({workspace,now,proactiveGoogle:google,proactiveModelConfig:modelConfig,calendarAgent,dayParser});
   const base='/api/office/proactive';
   async function request(path=base,body,headers={}) {
-    const options=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer mock_arrival_test_key_123',...headers},body:JSON.stringify(body)};
+    const auth = path.startsWith(base) ? {} : {Authorization:'Bearer mock_arrival_test_key_123'};
+    const options=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json',...auth,...headers},body:JSON.stringify(body)};
     let response;
     try {response=await handler(new Request('http://127.0.0.1'+path,options));}
     catch(error){response=errorResponse(error);}

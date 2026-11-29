@@ -1,5 +1,7 @@
 export const DEFAULT_MODEL = 'gpt-5.4';
 export const DEMO_AI_MODEL = 'gpt-5.4-2026-03-05';
+const handoffPrefix = 'intentspace.api-handoff:';
+const workspacePages = new Set(['/','/home.html','/office.html','/admin','/arrival-replay']);
 
 export class ApiSession {
   #key = '';
@@ -34,13 +36,48 @@ export class ApiSession {
   get localAvailable() { return this.#localAvailable; }
   get model() { return this.#demo?DEMO_AI_MODEL:this.#key?this.#model:this.#localModel; }
 
+  requestHeaders() {
+    if (this.#key) return {Authorization:`Bearer ${this.#key}`};
+    return this.source ? {'X-IntentSpace-Key-Source':this.source} : {};
+  }
+
+  // The next workspace document consumes the handoff once. The active Key stays in memory.
+  transferTo(url, browser = window) {
+    if ((!this.#key && !this.#demo) || url.origin !== browser.location.origin || !workspacePages.has(url.pathname)) return;
+    browser.name = handoffPrefix+JSON.stringify({destination:url.pathname+url.search,expires:Date.now()+30000,
+      key:this.#key,model:this.#model,demo:this.#demo});
+  }
+
+  bindNavigation(browser = window) {
+    if (browser.name?.startsWith(handoffPrefix)) {
+      const saved = browser.name.slice(handoffPrefix.length);
+      browser.name = '';
+      try {
+        const handoff = JSON.parse(saved);
+        if (handoff.destination === browser.location.pathname+browser.location.search && handoff.expires > Date.now() &&
+            browser.performance.getEntriesByType('navigation')[0]?.type === 'navigate') {
+          if (handoff.demo) this.configureDemo();
+          else this.configure(handoff.key,handoff.model);
+        }
+      } catch { /* Invalid handoffs leave the page unconfigured. */ }
+    }
+    browser.addEventListener('click',event=>{
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const link = event.target.closest?.('a[href]');
+      if (!link || (link.target && link.target !== '_self') || link.hasAttribute('download')) return;
+      const url = new URL(link.href);
+      if (url.pathname === browser.location.pathname && url.search === browser.location.search && url.hash) return;
+      this.transferTo(url,browser);
+    });
+  }
+
   begin(message) {
     if (!this.configured) throw new Error('API 設定で Key を入力してください');
     this.#controller?.abort();
     this.#controller = new AbortController();
     return {
       signal: this.#controller.signal,
-      headers: { 'Content-Type': 'application/json', ...(this.#key?{Authorization:`Bearer ${this.#key}`}:{'X-IntentSpace-Key-Source':this.source}) },
+      headers: { 'Content-Type': 'application/json', ...this.requestHeaders() },
       body: JSON.stringify({ message, model: this.model, history: this.#history }),
     };
   }

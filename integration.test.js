@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { withMcpClient } from './mcp-client.js';
 import { answerQuestion, readApiKey, validateChat, runOfficeImprovementAgent,parseLocalApiConfig,withLocalApiKey,
   createDemoAiLedger,demoQuotaDay,demoAiTokensUsed,requestModel } from './llm.js';
-import { ApiSession, ReviewComparison, compareReviewSnapshots } from './session.js';
+import { ApiSession, DEMO_AI_MODEL, ReviewComparison, compareReviewSnapshots } from './session.js';
 import { handleCloudRequest, withCloudDemoAi } from './cloud-api.js';
 import { createGoogleCalendar, encryptedGoogleStorage } from './google-calendar.js';
 import { HttpError, readJson, errorResponse } from './http-utils.js';
@@ -424,6 +424,40 @@ test('本地Key：页面只持有可用标志，网页覆盖优先，清除恢�
   session.clear();assert.equal(page.signal.aborted,true);assert.equal(session.source,'local');assert.equal(session.model,'gpt-4.1-mini');
   assert.doesNotMatch(JSON.stringify(session),new RegExp(fakeKey));
   session.configureLocal({available:false});assert.equal(session.configured,false);assert.throws(()=>session.begin('missing'),/API/);
+});
+
+test('API 設定：ホームと手動画面で引き継ぎ、再読み込みと別タブで消える',()=>{
+  const tab = {name:''};
+  function page(path,{type='navigate',context=tab}={}) {
+    const browser = {location:new URL(path,'https://demo.test'),performance:{getEntriesByType:()=>[{type}]},
+      get name(){return context.name;},set name(value){context.name=value;},
+      addEventListener(_type,listener){this.click=listener;}};
+    const session = new ApiSession();
+    session.bindNavigation(browser);
+    return {session, click(href,options){browser.click({target:{closest:()=>({href:new URL(href,browser.location).href,
+      hasAttribute:()=>false})},button:0,...options});}};
+  }
+  const home = page('/');
+  home.session.configure(fakeKey,'gpt-4.1-mini');
+  home.click('/office.html',{ctrlKey:true});
+  home.click('https://other.test/office.html');
+  assert.equal(tab.name,'');
+  home.click('/office.html?lang=ja&calendar=2026-11-29');
+  assert.equal(page('/office.html',{context:{name:''}}).session.source,null);
+  const office = page('/office.html?lang=ja&calendar=2026-11-29');
+  assert.equal(office.session.requestHeaders().Authorization,'Bearer '+fakeKey);
+  assert.equal(office.session.model,'gpt-4.1-mini');
+  assert.equal(tab.name,'');
+  office.click('/?lang=ja');
+  const returnedHome = page('/?lang=ja');
+  assert.equal(returnedHome.session.requestHeaders().Authorization,'Bearer '+fakeKey);
+  assert.equal(page('/?lang=ja',{type:'reload'}).session.source,null);
+  returnedHome.click('/office.html');
+  assert.equal(page('/office.html',{type:'reload'}).session.source,null);
+  returnedHome.session.configureDemo();
+  returnedHome.click('/admin');
+  assert.deepEqual(page('/admin').session.requestHeaders(),{'X-IntentSpace-Key-Source':'demo'});
+  assert.equal(tab.name,'');
 });
 test('本地Key配置：空值不自动启用，Key和模型格式错误不回显内容',()=>{
   assert.deepEqual(parseLocalApiConfig({}),{key:'',model:'gpt-5.4'});
@@ -1095,10 +1129,10 @@ test('公開Googleカレンダー：再読込、ワークスペース分離、�
   const b=fakeEvent('cloud-next','Private next-day review','2026-10-21','14:00','15:00');
   const workspaces=new Map();
   let exchanges=0,reads=0;
-  let descriptionReads=0,aiCalls=0;
+  let descriptionReads=0,aiCalls=0,demoReservations=0;
   let googleEvents=[b];
   const env={OFFICE_DEMO_OPENAI_API_KEY:'calendar_demo_fixture_secret',
-    DEMO_AI_QUOTA:{getByName:()=>({reserve:async()=>true,settle:async()=>{}})},
+    DEMO_AI_QUOTA:{getByName:()=>({reserve:async()=>{demoReservations++;return true;},settle:async()=>{}})},
     OFFICE_WORKSPACES:{getByName(workspaceId){
     if(!workspaces.has(workspaceId)){
       const values=new Map();
@@ -1127,11 +1161,12 @@ test('公開Googleカレンダー：再読込、ワークスペース分離、�
         if(new URL(request.url).pathname==='/oauth/google/callback')return await google.callback(request);
         const authorized=await withCloudDemoAi(request,env);
         return await handleStoredOfficeRequest(authorized,workspace,{now:cloudNow,storedProactive:true,proactiveGoogle:google,
-          proactiveModelConfig:()=>({key:readApiKey(authorized),model:'gpt-5.4'}),
           calendarAgent:(client,key,input,options)=>runCalendarAgent(client,key,input,{...options,fetchImpl:async(_url,outbound)=>{
             aiCalls++;
-            assert.equal(outbound.headers.Authorization,'Bearer calendar_demo_fixture_secret');
+            const personal=request.headers.has('Authorization');
+            assert.equal(outbound.headers.Authorization,'Bearer '+(personal?fakeKey:'calendar_demo_fixture_secret'));
             const data=JSON.parse(outbound.body);
+            assert.equal(data.model,personal?'gpt-4.1-mini':DEMO_AI_MODEL);
             const call=(name,args)=>Response.json({usage:{total_tokens:50},output:[{type:'function_call',name,call_id:name,arguments:JSON.stringify(args)}]});
             if(data.tool_choice.name)return call(data.tool_choice.name,{date:input.date});
             const outputs=Object.fromEntries(data.input.filter(item=>item.type==='function_call_output').map(item=>[item.call_id,JSON.parse(item.output).result]));
@@ -1150,7 +1185,7 @@ test('公開Googleカレンダー：再読込、ワークスペース分離、�
   }}};
   const call=(path,cookie,body,origin,googleAi=false)=>handleCloudRequest(new Request(base+path,{
     method:body===undefined?'GET':'POST',headers:{...(cookie?{Cookie:cookie}:{}),...(origin?{Origin:origin}:{}),
-      ...(googleAi?{'X-IntentSpace-Key-Source':'demo'}:{}),
+      ...(googleAi===true?{'X-IntentSpace-Key-Source':'demo'}:googleAi?{Authorization:`Bearer ${googleAi}`} : {}),
       ...(body===undefined?{}:{'Content-Type':'application/json'})},...(body===undefined?{}:{body:JSON.stringify(body)})
   }),env,fixture);
   const cookieOf=r=>r.headers.getSetCookie()[0].split(';')[0];
@@ -1270,12 +1305,22 @@ test('公開Googleカレンダー：再読込、ワークスペース分離、�
   assert.equal((await aiCheck()).status,200);
   assert.equal(aiCalls,paidRequests);
   assert.equal((await (await call(office+'/workspace',cookie)).json()).meetings.length,1);
-  const confirmAi={plan_id:analyzed.plan_id,proposal_id:aiRoom.id,space_id:aiRoom.candidates[0].id,confirmed:true};
+  const quotaAfterDemo=demoReservations;
+  assert.ok(quotaAfterDemo>0);
+  const personal=await call(proactive+'/refresh',cookie,{locale:'ja',model:'gpt-4.1-mini'},base,fakeKey);
+  assert.equal(personal.status,202);
+  const personalPlan=await personal.json(),personalRoom=personalPlan.cards.find(c=>c.kind==='meeting');
+  assert.deepEqual([personalRoom.status,personalRoom.people,personalRoom.time],['proposed',4,'16:00']);
+  const personalRequests=aiCalls;
+  assert.ok(personalRequests>paidRequests);
+  assert.equal(demoReservations,quotaAfterDemo);
+  assert.equal((await (await call(office+'/workspace',cookie)).json()).meetings.length,1);
+  const confirmAi={plan_id:personalPlan.plan_id,proposal_id:personalRoom.id,space_id:personalRoom.candidates[0].id,confirmed:true};
   const result=await (await call(proactive+'/confirm',cookie,confirmAi,base)).json();
   assert.equal(result.booking.title,'Google Calendar');
   assert.ok(result.booking.request.features.includes('monitor'));
   assert.equal((await (await call(office+'/workspace',cookie)).json()).meetings.length,2);
-  assert.equal(aiCalls,paidRequests);
+  assert.equal(aiCalls,personalRequests);
   assert.equal((await call(proactive+'/google/disconnect',cookie,{},base)).status,200);
   assert.equal((await (await call(proactive,cookie)).json()).google.connected,false);
   assert.equal(own.workspace.load().state.arrival_run,null);

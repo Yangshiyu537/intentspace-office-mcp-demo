@@ -549,7 +549,7 @@ export function createMeetingState({rooms, now=()=>new Date(),persisted,initialR
     if(!result.success)throw new HttpError(400,'invalid_admin_input');
     return result.data;
   }
-  function checkedData(data,{historical=false}={}){
+  function checkedData(data,{historical=false,existing}={}){
     if(!data)throw new HttpError(400,'invalid_admin_input');
     const today=referenceDate(),last=new Date(Date.parse(today)+30*86400000).toISOString().slice(0,10);
     if(!historical&&(data.date<today||data.date>last))throw new HttpError(400,'date_range');
@@ -558,9 +558,13 @@ export function createMeetingState({rooms, now=()=>new Date(),persisted,initialR
     if(!historical)assertFuture(data);
     const room=rooms.find(r=>r.id===data.space_id);if(!room)throw new HttpError(400,'invalid_room');
     if(data.people>room.capacity)throw new HttpError(409,'capacity_exceeded');
-    if(missingFeatures(room,data.features).length)throw new HttpError(409,'equipment_missing');
-    return {...data,start,end,end_time:clock(end),name:room.name,
-      request:{date:data.date,time:data.time,duration:data.duration,people:data.people,kind:room.kind,features:data.features}};
+    // Retire the old simulated quiet setting when editing an existing CONNECT booking in place.
+    const legacyQuiet=room.kind==='desk'&&room.area==='connect'&&!room.features.includes('quiet')&&
+      existing?.space_id===room.id&&existing.request.features.includes('quiet');
+    const features=legacyQuiet?data.features.filter(feature=>feature!=='quiet'):data.features;
+    if(missingFeatures(room,features).length)throw new HttpError(409,'equipment_missing');
+    return {...data,features,start,end,end_time:clock(end),name:room.name,
+      request:{date:data.date,time:data.time,duration:data.duration,people:data.people,kind:room.kind,features}};
   }
   async function checkAvailability(candidate,excludeId,recommend){
     const all=calendar().filter(r=>r.id!==excludeId);
@@ -609,7 +613,7 @@ export function createMeetingState({rooms, now=()=>new Date(),persisted,initialR
     let updated;
     if(action==='create'||action==='update'){
       const historical=record&&['completed','cancelled'].includes(record.status);
-      const data=checkedData(input.data,{historical});
+      const data=checkedData(input.data,{historical,existing:record});
       if(historical&&(data.date!==record.date||data.time!==record.time||data.duration!==record.request.duration||data.space_id!==record.space_id))throw new HttpError(409,'history_schedule');
       if(record?.source==='attendance'&&data.assigned_to!=='A')throw new HttpError(400,'attendance_owner');
       if(record?.source==='preset'&&data.assigned_to!=='other')throw new HttpError(400,'preset_owner');

@@ -9,6 +9,8 @@ import { createReplayUI } from './replay-ui.js';
 const $ = id => document.getElementById(id);
 const escape = value => String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const apiSession = new ApiSession();
+apiSession.bindNavigation(window);
+if(apiSession.source==='page')$('model').value=apiSession.model;
 const comparison = new ReviewComparison();
 const demoComparison = new ReviewComparison();
 let locale = new URLSearchParams(location.search).get('lang') === 'en' ? 'en' : 'ja';
@@ -1325,7 +1327,7 @@ window.addEventListener('pagehide',()=>{
 window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});
 calendarUI=createCalendarUI({document,api,perform,getWorkspace:()=>workspace,getText:()=>t,isBusy:()=>working,
   onChange:sync,onReturn:(date,google)=>{
-    if(google){location.href=new URL('/?lang='+locale,location.href).href;return;}
+    if(google){const home=new URL('/?lang='+locale,location.href);apiSession.transferTo(home,window);location.href=home.href;return;}
     showQuickPanel('quickNatural');
     if(planSource==='manual')manualDraft=$('intent').value;
     planSource='calendar';

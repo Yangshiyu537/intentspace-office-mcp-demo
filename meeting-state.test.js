@@ -969,6 +969,31 @@ test('回帰：古い日付の終了履歴を訂正・削除・復元しても�
   assert.equal(record.status,'completed');assert.equal(record.deleted,false);assert.equal(store.snapshot().clock.time,'13:45');
 });
 
+test('回帰：保存済みのCONNECT履歴を同じ席で編集でき、古い静音条件だけを外す',async()=>{
+  const legacyRooms=officeRooms.map(room=>room.name==='C-003'&&!room.features.includes('quiet')
+    ? {...room,features:[...room.features,'quiet']}:room);
+  const legacy=createHistoricalDemoState({rooms:legacyRooms,now:instant}).exportState();
+  const before=legacy.records.find(record=>record.name==='C-003');
+  // Older workspaces stored a quiet requirement on the seeded CONNECT reservation.
+  before.request.features=['quiet'];
+  const rooms=officeRooms.map(room=>room.name==='C-003'
+    ? {...room,features:room.features.filter(feature=>feature!=='quiet')}:room);
+  const store=createCoreMeetingState({rooms,now:instant,persisted:legacy});
+  assert.equal(store.initializeDemoHistory(),false);
+  assert.deepEqual(store.snapshot().reservations.find(record=>record.id===before.id).request.features,['quiet']);
+  const data={title:'History correction',date:before.date,time:before.time,duration:before.request.duration,people:before.people,
+    space_id:before.space_id,features:['quiet'],booked_by:before.booked_by,assigned_to:before.assigned_to};
+  await assert.rejects(store.adminMutate('update',{...recordMutation(before),data:{...data,features:['quiet','projector']}},recommendOfficeRooms),/equipment_missing/);
+  const {record}=await store.adminMutate('update',{...recordMutation(before),data},recommendOfficeRooms);
+  for(const key of ['id','date','time','end_time','space_id','source','status','actual_start','actual_end'])assert.equal(record[key],before[key]);
+  assert.equal(record.title,data.title);
+  assert.deepEqual(record.request.features,[]);
+  assert.equal(store.exportState().records.length,legacy.records.length);
+  await assert.rejects(store.adminMutate('update',{...recordMutation(record),data},recommendOfficeRooms),/equipment_missing/);
+  const newBooking={...data,date:today,time:'13:00',duration:60};
+  await assert.rejects(store.adminMutate('create',mutation(newBooking),recommendOfficeRooms),/equipment_missing/);
+});
+
 test('回帰：進行中の参加記録を管理者が終了・編集・削除・復元できる',async()=>{
   const store=createMeetingState({rooms:officeRooms,now:instant});
   let record=store.attend(await attendanceInput(store)).meeting;

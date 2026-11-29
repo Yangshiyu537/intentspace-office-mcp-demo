@@ -1,7 +1,13 @@
+import { ApiSession } from './session.js';
+import { applyLanguage, translator, errorKey } from './ui-i18n.js';
+
 const $ = id => document.getElementById(id);
 const query = new URLSearchParams(location.search);
 const locale = query.get('lang') === 'en' ? 'en' : 'ja';
 const en = locale === 'en';
+const t = translator(locale);
+const apiSession = new ApiSession();
+apiSession.bindNavigation();
 const replayMode = location.pathname === '/arrival-replay';
 const strings = en ? {
   admin:'Admin',consentContinue:'Continue to Google',consentCancel:'Back',
@@ -14,6 +20,7 @@ const strings = en ? {
   simulation:'Arrival simulation',clock:'Simulated time ',enter:'Simulate employee A arriving',demo:'Sample calendar',
   linked:'Google Calendar connected',reconnect:'Reconnect Google Calendar',waiting:'Waiting for arrival',
   googleAiLabel:'Analyze events with Demo AI',
+  personalAiLabel:'Analyze events with my API Key',
   googleAiHint:'Event titles and descriptions used for suggestions are sent to OpenAI.',
   demo_ai_unconfigured:'Demo AI is not configured.',
   demo_ai_quota_exhausted:'Today’s Demo AI quota has been used.',
@@ -57,6 +64,7 @@ const strings = en ? {
   simulation:'入室シミュレーション',clock:'模擬時刻 ',enter:'社員 A を入室させる',demo:'サンプル日程',
   linked:'Google Calendar 接続済み',reconnect:'Google Calendar を再接続',waiting:'入室を待っています',
   googleAiLabel:'デモ用AIで日程を分析',
+  personalAiLabel:'自分のAPI Keyで日程を分析',
   googleAiHint:'提案に使う予定の件名と説明を OpenAI に送信します。',
   demo_ai_unconfigured:'デモ用AIが設定されていません。',
   demo_ai_quota_exhausted:'本日のデモ用AIの利用枠を使い切りました。',
@@ -92,6 +100,7 @@ const strings = en ? {
 };
 const api = replayMode ? '/api/office/arrival-replay' : '/api/office/proactive';
 let state;
+let demoAi = null;
 let busy = false, requestingSuggestions = false;
 let stateRead;
 const calendarCheckInterval = 6000;
@@ -107,6 +116,7 @@ const errorMessage = code => {
 };
 
 document.documentElement.lang = locale;
+applyLanguage(locale);
 document.title = (replayMode?strings.replayTitle:strings.heading) + ' | IntentSpace';
 for (const [id,key] of Object.entries({arrivalHeading:'heading',manualLink:'manual',sourceHeading:'calendar',
   connectGoogle:'connect',disconnectGoogle:'disconnect',simulationHeading:'simulation',simulateArrival:'enter',
@@ -152,8 +162,15 @@ function notify(message = '') {
 
 async function call(path = '', body, googleAnalysis = false) {
   const headers = {'Content-Type':'application/json'};
-  if (googleAnalysis && state?.deployment === 'cloud' && state.google.connected && $('useGoogleAi').checked)
-    headers['X-IntentSpace-Key-Source'] = 'demo';
+  if (googleAnalysis && state?.google.connected &&
+      (state.deployment === 'cloud' ? $('useGoogleAi').checked : ['page','demo'].includes(apiSession.source))) {
+    if (apiSession.source === 'page') {
+      Object.assign(headers,apiSession.requestHeaders());
+      body = {...body,model:apiSession.model};
+    } else {
+      headers['X-IntentSpace-Key-Source'] = 'demo';
+    }
+  }
   const response = await fetch(api+path,body === undefined ? {cache:'no-store'} : {
     method:'POST',headers,body:JSON.stringify(body),cache:'no-store'
   });
@@ -161,6 +178,68 @@ async function call(path = '', body, googleAnalysis = false) {
   if (!response.ok) throw new Error(data.error);
   return data;
 }
+
+function renderSettings() {
+  const status = {page:'pageKeyConfigured',demo:'demoAiBadge',local:'localKeyConfigured'}[apiSession.source] ?? 'keyNotConfigured';
+  $('keyConfigBadge').textContent = t(status);
+  $('keyConfigBadge').classList.toggle('connected',apiSession.configured);
+  $('googleAiLabel').textContent = strings[apiSession.source === 'page' ? 'personalAiLabel' : 'googleAiLabel'];
+  $('demoAiControls').hidden = !demoAi;
+  $('useDemoAi').disabled = !demoAi?.configured || !demoAi.available || apiSession.source === 'demo';
+  if (!demoAi) return;
+  const number = value => value.toLocaleString(locale);
+  const quota = t('demoAiQuota').replace('{model}',demoAi.model).replace('{free}',number(demoAi.free_group_tokens))
+    .replace('{cap}',number(demoAi.limit_tokens)).replace('{left}',number(demoAi.remaining_tokens));
+  $('demoAiQuota').textContent = quota + (!demoAi.configured ? ' '+t('demo_ai_unconfigured') : !demoAi.available ? ' '+t('demo_ai_quota_exhausted') : '');
+}
+
+async function loadSettings() {
+  const response = await fetch('/api/office/config',{cache:'no-store'});
+  const config = await response.json();
+  if (!response.ok) throw new Error(config.error);
+  apiSession.configureLocal({available:config.local_key_available === true,model:config.local_model});
+  demoAi = config.demo_ai ?? null;
+  renderSettings();
+}
+
+function settingsError(error) {
+  $('keyStatus').textContent = t(errorKey(error));
+}
+
+function selectSettings(activate, message) {
+  try {
+    activate();
+    $('key').value = '';
+    $('useGoogleAi').checked = false;
+    lastCalendarCheck = 0;
+    $('keyStatus').textContent = t(message);
+    renderSettings();
+  } catch (error) {
+    settingsError(error);
+  }
+}
+
+renderSettings();
+$('openSettings').addEventListener('click',()=>{
+  $('model').value = apiSession.model;
+  $('keyStatus').textContent = '';
+  $('settingsDialog').showModal();
+  loadSettings().catch(settingsError);
+});
+$('closeSettings').addEventListener('click',()=>$('settingsDialog').close());
+$('settingsDialog').addEventListener('close',()=>{$('key').value = '';});
+$('keyForm').addEventListener('submit',event=>{
+  event.preventDefault();
+  selectSettings(()=>apiSession.configure($('key').value.trim(),$('model').value.trim()),'keyReady');
+});
+$('useDemoAi').addEventListener('click',()=>{
+  selectSettings(()=>apiSession.configureDemo(),'demoAiReady');
+  $('model').value = apiSession.model;
+});
+$('clearKey').addEventListener('click',()=>{
+  selectSettings(()=>apiSession.clear(),apiSession.localAvailable ? 'localKeyRestored' : 'keyCleared');
+  $('model').value = apiSession.model;
+});
 
 function node(tag, className, content) {
   const element = document.createElement(tag);
@@ -385,6 +464,13 @@ $('disconnectGoogle').addEventListener('click',()=>perform(async()=>{
   state = await call('/google/disconnect',{});
   $('useGoogleAi').checked = false;
 }));
+window.addEventListener('pagehide',()=>{apiSession.clear();$('key').value = '';});
+window.addEventListener('pageshow',event=>{
+  if (!event.persisted) return;
+  $('useGoogleAi').checked = false;
+  $('model').value = apiSession.model;
+  renderSettings();
+});
 if (query.get('google') === 'error') notify(strings.connectFailed);
 if (query.has('google')) history.replaceState(null,'',en?'/?lang=en':'/');
 refresh().catch(error=>{notify(errorMessage(error.message));if(!replayMode)renderSchedule(null,strings.scheduleError);});
