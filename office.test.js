@@ -529,15 +529,36 @@ test('個人席：既存の483図形と安定ID・変換座標を共有する',(
   assert.deepEqual(layoutPosition('east','east-seat-001').point,seats[0].point);
 });
 
+test('個人席：CONNECTに静かな席を設定せず、東西エリアの静かな席数は維持する',()=>{
+  const seats=layoutSeats();
+  assert.ok(seats.filter(r=>r.area==='connect').every(r=>!r.features.includes('quiet')));
+  assert.equal(seats.filter(r=>r.area==='east'&&r.features.includes('quiet')).length,73);
+  assert.equal(seats.filter(r=>r.area==='west'&&r.features.includes('quiet')).length,60);
+});
+
+test('個人席推薦：CONNECTと静かさを同時に指定すると候補がない',async()=>{
+  const request={date:'2026-10-20',time:'09:00',duration:60,people:1,kind:'desk',features:['area_connect','quiet']};
+  const result=await recommendOfficeRooms(request,[],request.date,{includeSeeded:false});
+  assert.equal(result.candidates.length,0);
+});
+
+test('個人席推薦：静かな席の候補にCONNECTを含めない',async()=>{
+  const request={date:'2026-10-20',time:'09:00',duration:60,people:1,kind:'desk',features:['quiet']};
+  const result=await recommendOfficeRooms(request,[],request.date,{includeSeeded:false});
+  assert.ok(result.candidates.length>0);
+  assert.ok(result.candidates.every(r=>r.area!=='connect'));
+});
+
 test('個人席推薦：全ページのMCP照会、エリア・設備・快適性と空きの検証',async()=>{
   const request={date:'2026-10-20',time:'09:00',duration:60,people:1,kind:'desk',features:[]};
   const all=await recommendOfficeRooms(request,[],request.date,{includeSeeded:false});
   assert.equal(all.candidates.length,484);
   assert.equal(all.trace.filter(x=>x.name==='search_spaces').length,5);
   for(const zone of ['east','west','connect']){
-    const result=await recommendOfficeRooms({...request,features:['area_'+zone,'window','quiet','low_airflow','avoid_cold']},[],request.date,{includeSeeded:false});
+    const seatFeatures=['window',...(zone==='connect'?[]:['quiet']),'low_airflow'];
+    const result=await recommendOfficeRooms({...request,features:['area_'+zone,...seatFeatures,'avoid_cold']},[],request.date,{includeSeeded:false});
     assert.ok(result.candidates.length>0);
-    assert.ok(result.candidates.every(r=>r.area===zone&&['window','quiet','low_airflow'].every(f=>r.features.includes(f))));
+    assert.ok(result.candidates.every(r=>r.area===zone&&seatFeatures.every(f=>r.features.includes(f))));
     const ordered=[...result.candidates].sort((a,b)=>compareComfort(a,b,['avoid_cold']));assert.deepEqual(result.candidates,ordered);
     const first=result.candidates[0];
     const blocked=await recommendOfficeRooms({...request,features:['area_'+zone]},[{id:'busy',space_id:first.id,date:request.date,start:540,end:600,status:'reserved'}],request.date,{includeSeeded:false});
@@ -1358,9 +1379,9 @@ test('実フロントTSG：別区切替を保ち、開始でDに移動、参加�
 test('実フロント個人席：三区の推薦→取消→再予約→開始移動→終了、既存予約と競合を検査',async()=>{
   for(const zone of ['east','west','connect']){
     const activity={type:'desk',title:'Personal work',date:today,time:'09:00',duration:60,people:1,window_start:null,window_end:null,
-      features:['area_'+zone,'window','quiet','low_airflow','avoid_cold'],participants:[],existing_id:null,unclear:[]};
+      features:['area_'+zone,'window',...(zone==='connect'?[]:['quiet']),'low_airflow','avoid_cold'],participants:[],existing_id:null,unclear:[]};
     const ui=await employeeUi({dayParser:async()=>({activities:[activity],questions:[]})});await ui.configureGpt();
-    await ui.submit('Today 09:00 for one hour, a quiet window seat with weak airflow.');
+    await ui.submit(`Today 09:00 for one hour, a ${zone==='connect'?'':'quiet '}window seat with weak airflow.`);
     assert.match(ui.get('layoutSvg').innerHTML,new RegExp(zone+'-seat-'));assert.ok(ui.get('roomChoice').value.startsWith(zone+'-seat-'));
     assert.equal((await ui.state()).meetings.length,0);
     const id=ui.get('roomChoice').value;await ui.inspectRoom(id);

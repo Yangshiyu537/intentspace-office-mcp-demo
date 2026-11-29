@@ -67,7 +67,9 @@ export function historicalDemoReservations(anchorDate, rooms) {
   const inventory=new Map(rooms.map(room=>[room.name,room]));
   const result=[];
   for(const [day,date] of dates.entries()){
-    const desk=rooms.find(room=>room.kind==='desk'&&room.area===['east','west','connect'][day%3]&&room.features.includes('quiet'));
+    const zone=['east','west','connect'][day%3],deskFeatures=zone==='connect'?[]:['quiet'];
+    // CONNECT is the conversation area: keep the published fixture seat (C-003) without a quiet requirement.
+    const desk=zone==='connect'?inventory.get('C-003'):rooms.find(room=>room.kind==='desk'&&room.area===zone&&room.features.includes('quiet'));
     const cases=[
       ['B',540,30,3,'Small meeting',['monitor']],
       ['X',600,30,3,'Small meeting',['monitor']],
@@ -75,7 +77,7 @@ export function historicalDemoReservations(anchorDate, rooms) {
       ['D',day<3?540:780,30,4,'Capacity matched',['monitor']],
       ['E',day<3?540:840,45,6,'Capacity matched',['monitor']],
       ['B',900,30,4,'Small meeting',['monitor']],
-      [desk?.name,540,120,1,'Desk work',['quiet']],
+      [desk?.name,540,120,1,'Desk work',deskFeatures],
       ['B',960,30,2,'Cancelled meeting',['monitor'],'cancelled']
     ];
     for(const [index,[name,start,duration,people,label,features,status='completed']] of cases.entries()){

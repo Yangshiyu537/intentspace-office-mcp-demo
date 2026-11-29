@@ -48,7 +48,7 @@ export function layoutSeats() {
       const id=tag.match(/data-seat-id="([^"]+)"/)?.[1];
       if(id){
         const number=Number(id.split('-').at(-1)),prefix={east:'E',west:'W',connect:'C'}[zone];
-        const features=['area_'+zone,...(number%4===0?['window']:[]),...(number%3===0?['quiet']:[]),...(number%5!==0?['low_airflow']:[]),...(number%2===0?['monitor']:[])];
+        const features=['area_'+zone,...(number%4===0?['window']:[]),...((zone==='east'||zone==='west')&&number%3===0?['quiet']:[]),...(number%5!==0?['low_airflow']:[]),...(number%2===0?['monitor']:[])];
         seats.push({id,name:prefix+'-'+String(number).padStart(3,'0'),area:zone,point:[matrix[4],matrix[5]],kind:'desk',capacity:1,features,
           capacity_source:'simulation',features_source:'simulation',corporate_mapping:'unbound'});
       }
