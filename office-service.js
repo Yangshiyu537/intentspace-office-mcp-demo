@@ -507,7 +507,7 @@ export async function handleStoredOfficeRequest(request,storage,{now=()=>new Dat
   writes.push('/api/office/calendar/analyze','/api/office/calendar/export','/api/office/calendar/review',
     '/api/office/insights/decision','/api/office/insights/import-batch');
   if(options.storedProactive){
-    for(const suffix of ['/arrival','/refresh','/confirm','/google/connect','/google/disconnect'])writes.push(proactive+suffix);
+    for(const suffix of ['/arrival','/refresh','/check-calendar','/confirm','/google/connect','/google/disconnect'])writes.push(proactive+suffix);
     if(request.method==='POST')writes.push(proactive+'/calendar');
   }
   if(path==='/api/office/calendar'){if(request.method==='GET')reads.push(path);else writes.push(path);}
@@ -523,7 +523,8 @@ export async function handleStoredOfficeRequest(request,storage,{now=()=>new Dat
   const response=await service(request);
   if(response.ok&&path==='/api/office/improvements'&&(storage.load()?.version??0)!==(saved?.version??0))throw new HttpError(409,'state_changed');
   // Detection results are saved too, also when only a read (a new day) triggered a run.
-  if(response.ok&&(!saved||initialized||writes.includes(path)||workspace.insightsDirty())){
+  const changedByRequest=writes.includes(path)&&(path!==proactive+'/check-calendar'||response.status===202);
+  if(response.ok&&(!saved||initialized||changedByRequest||workspace.insightsDirty())){
     if(!storage.commit(saved?.version??0,workspace.exportState()))throw new HttpError(409,'state_changed');
   }
   if(options.storedProactive&&(path===proactive||path.startsWith(proactive+'/')))return response;

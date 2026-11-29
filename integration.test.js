@@ -17,6 +17,7 @@ import { createDataset, createReviewDemoDataset } from './queries.js';
 import { handleStoredOfficeRequest, officeRooms } from './office-service.js';
 import { historicalDemoReservations, HISTORICAL_DEMO_ANCHOR } from './meeting-state.js';
 import { createFrontendServer } from './build-assets.js';
+import { runCalendarAgent } from './calendar-service.js';
 
 const fixture = loadData(fileURLToPath(new URL('./demo-data', import.meta.url)));
 // Fixed model-response fixtures: no NLP implementation or network requests in these tests.
@@ -1094,8 +1095,11 @@ test('公開Googleカレンダー：再読込、ワークスペース分離、�
   const b=fakeEvent('cloud-next','Private next-day review','2026-10-21','14:00','15:00');
   const workspaces=new Map();
   let exchanges=0,reads=0;
-  const fallback=message=>assert.fail(message);
-  const env={OFFICE_WORKSPACES:{getByName(workspaceId){
+  let descriptionReads=0,aiCalls=0;
+  let googleEvents=[b];
+  const env={OFFICE_DEMO_OPENAI_API_KEY:'calendar_demo_fixture_secret',
+    DEMO_AI_QUOTA:{getByName:()=>({reserve:async()=>true,settle:async()=>{}})},
+    OFFICE_WORKSPACES:{getByName(workspaceId){
     if(!workspaces.has(workspaceId)){
       const values=new Map();
       workspaces.set(workspaceId,{workspace:memoryStorage(),values});
@@ -1114,19 +1118,39 @@ test('公開Googleカレンダー：再読込、ワークスペース分離、�
           }
           assert.equal(parsed.hostname,'www.googleapis.com');
           assert.equal(options.method??'GET','GET');
+          if (/\bdescription\b/.test(parsed.searchParams.get('fields'))) descriptionReads++;
           assert.equal(options.headers.Authorization,'Bearer '+issued);
           reads++;
-          return Response.json({items:[a,b]});
+          return Response.json({items:googleEvents});
         }});
       try{
         if(new URL(request.url).pathname==='/oauth/google/callback')return await google.callback(request);
-        return await handleStoredOfficeRequest(request,workspace,{now:cloudNow,storedProactive:true,proactiveGoogle:google,
-          proactiveModelConfig:()=>fallback('Google data must not reach a model'),calendarAgent:()=>fallback('Google data must not reach MCP model context')});
+        const authorized=await withCloudDemoAi(request,env);
+        return await handleStoredOfficeRequest(authorized,workspace,{now:cloudNow,storedProactive:true,proactiveGoogle:google,
+          proactiveModelConfig:()=>({key:readApiKey(authorized),model:'gpt-5.4'}),
+          calendarAgent:(client,key,input,options)=>runCalendarAgent(client,key,input,{...options,fetchImpl:async(_url,outbound)=>{
+            aiCalls++;
+            assert.equal(outbound.headers.Authorization,'Bearer calendar_demo_fixture_secret');
+            const data=JSON.parse(outbound.body);
+            const call=(name,args)=>Response.json({usage:{total_tokens:50},output:[{type:'function_call',name,call_id:name,arguments:JSON.stringify(args)}]});
+            if(data.tool_choice.name)return call(data.tool_choice.name,{date:input.date});
+            const outputs=Object.fromEntries(data.input.filter(item=>item.type==='function_call_output').map(item=>[item.call_id,JSON.parse(item.output).result]));
+            const [event]=outputs.get_calendar_events.events;
+            assert.equal(outputs.get_calendar_events.events.length,1);
+            assert.equal(event.title,'対面、合計4人。モニター必須');
+            assert.equal(event.notes,'企画会議');
+            if(!outputs.recommend_calendar_event)return call('recommend_calendar_event',{
+              event_id:event.id,event_version:event.version,type:'meeting',people:4,features:['monitor'],unclear:[]
+            });
+            assert.equal(outputs.recommend_calendar_event.proposal.status,'proposed');
+            return Response.json({usage:{total_tokens:50},output:[{type:'message',content:[{type:'output_text',text:'Room checked.'}]}]});
+          }})});
       }catch(error){return errorResponse(error);}
     }};
   }}};
-  const call=(path,cookie,body,origin)=>handleCloudRequest(new Request(base+path,{
+  const call=(path,cookie,body,origin,googleAi=false)=>handleCloudRequest(new Request(base+path,{
     method:body===undefined?'GET':'POST',headers:{...(cookie?{Cookie:cookie}:{}),...(origin?{Origin:origin}:{}),
+      ...(googleAi?{'X-IntentSpace-Key-Source':'demo'}:{}),
       ...(body===undefined?{}:{'Content-Type':'application/json'})},...(body===undefined?{}:{body:JSON.stringify(body)})
   }),env,fixture);
   const cookieOf=r=>r.headers.getSetCookie()[0].split(';')[0];
@@ -1162,10 +1186,50 @@ test('公開Googleカレンダー：再読込、ワークスペース分離、�
   assert.deepEqual(preview,{today:'2026-10-20',date:'2026-10-21',events:[{title:b.summary,time:'14:00',end_time:'15:00',all_day:false}]});
   assert.deepEqual((await (await call(proactive+'/next-calendar',other)).json()).events,[]);
   assert.equal((await (await call(proactive+'/calendar?start=2026-10-20&end=2026-10-20',other)).json()).error,'google_authorization');
+  const check=()=>call(proactive+'/check-calendar',cookie,{locale:'en'},base);
+  const readsBeforeArrival=reads;
+  assert.equal((await (await check()).json()).status,'waiting');
+  assert.equal(reads,readsBeforeArrival);
   const input={event_id:crypto.randomUUID(),employee_id:'A',direction:'enter',locale:'en'};
   const arrived=await call(proactive+'/arrival',cookie,input,base);
   assert.equal(arrived.status,202);
-  assert.equal((await arrived.json()).cards.find(c=>c.kind==='meeting').status,'needs_input');
+  const original=await arrived.json();
+  assert.equal(original.cards.some(c=>c.kind==='meeting'),false);
+  const versionAfterArrival=own.workspace.load().version;
+  const unchanged=await check();
+  assert.equal(unchanged.status,200);
+  assert.equal((await unchanged.json()).plan_id,original.plan_id);
+  assert.equal(own.workspace.load().version,versionAfterArrival);
+
+  const meetingEvent={...a,summary:'[4人] Same-day test',location:'办公室'};
+  googleEvents=[meetingEvent,b];
+  const readsBeforeCheck=reads;
+  const added=await check();
+  assert.equal(added.status,202);
+  const withMeeting=await added.json();
+  const newRoom=withMeeting.cards.find(c=>c.kind==='meeting');
+  assert.equal(newRoom.status,'proposed');
+  assert.equal(newRoom.time,'13:00');
+  assert.deepEqual(withMeeting.arrival,original.arrival);
+  assert.equal(reads,readsBeforeCheck+1);
+
+  const rescheduled={...fakeEvent(a.id,meetingEvent.summary,'2026-10-20','15:00','16:00'),etag:'moved',location:'office'};
+  googleEvents=[rescheduled,b];
+  const moved=await check();
+  assert.equal(moved.status,202);
+  const updated=await moved.json();
+  assert.equal(updated.cards.find(c=>c.kind==='meeting').time,'15:00');
+  const oldChoice={plan_id:withMeeting.plan_id,proposal_id:newRoom.id,space_id:newRoom.candidates[0].id,confirmed:true};
+  assert.equal((await call(proactive+'/confirm',cookie,oldChoice,base)).status,409);
+
+  googleEvents=[{...rescheduled,status:'cancelled'},b];
+  const cancelled=await check();
+  assert.equal(cancelled.status,202);
+  assert.equal((await cancelled.json()).cards.some(c=>c.kind==='meeting'),false);
+  assert.equal((await (await call(office+'/workspace',cookie)).json()).meetings.length,0);
+
+  googleEvents=[a,b];
+  assert.equal((await (await check()).json()).cards.find(c=>c.kind==='meeting').status,'needs_input');
   const calendar=await (await call(proactive+'/calendar?start=2026-10-20&end=2026-10-21',cookie)).json();
   const supplement=event=>({id:event.id,source_version:event.source_version,revision:calendar.revision,date:event.date,title:event.title,
     time:event.time,end_time:event.end_time,people:4,format:'in_person',notes:'A monitor'});
@@ -1185,6 +1249,33 @@ test('公開Googleカレンダー：再読込、ワークスペース分離、�
   assert.equal(booked.booking.title,'Google Calendar');
   assert.ok(booked.booking.request.features.includes('monitor'));
   assert.equal((await (await call(proactive+'/confirm',cookie,bookingAction,base)).json()).reused,true);
+  googleEvents=[rescheduled,b];
+  assert.equal((await check()).status,202);
+  assert.deepEqual((await (await call(office+'/workspace',cookie)).json()).meetings.map(record=>record.id),[booked.booking.id]);
+  assert.equal(descriptionReads,0);
+  assert.equal(aiCalls,0);
+
+  const aiEvent={...fakeEvent('ai-event','対面、合計4人。モニター必須','2026-10-20','16:00','16:45'),description:'<p>企画会議</p>'};
+  googleEvents=[aiEvent,b];
+  const aiCheck=()=>call(proactive+'/check-calendar',cookie,{locale:'ja'},base,true);
+  const analyzedResponse=await aiCheck();
+  assert.equal(analyzedResponse.status,202);
+  const analyzed=await analyzedResponse.json();
+  const aiRoom=analyzed.cards.find(c=>c.kind==='meeting');
+  assert.deepEqual([aiRoom.status,aiRoom.people,aiRoom.time],['proposed',4,'16:00']);
+  assert.ok(aiRoom.candidates.length);
+  assert.equal(descriptionReads,1);
+  const paidRequests=aiCalls;
+  assert.ok(paidRequests>0);
+  assert.equal((await aiCheck()).status,200);
+  assert.equal(aiCalls,paidRequests);
+  assert.equal((await (await call(office+'/workspace',cookie)).json()).meetings.length,1);
+  const confirmAi={plan_id:analyzed.plan_id,proposal_id:aiRoom.id,space_id:aiRoom.candidates[0].id,confirmed:true};
+  const result=await (await call(proactive+'/confirm',cookie,confirmAi,base)).json();
+  assert.equal(result.booking.title,'Google Calendar');
+  assert.ok(result.booking.request.features.includes('monitor'));
+  assert.equal((await (await call(office+'/workspace',cookie)).json()).meetings.length,2);
+  assert.equal(aiCalls,paidRequests);
   assert.equal((await call(proactive+'/google/disconnect',cookie,{},base)).status,200);
   assert.equal((await (await call(proactive,cookie)).json()).google.connected,false);
   assert.equal(own.workspace.load().state.arrival_run,null);

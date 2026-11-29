@@ -114,7 +114,7 @@ const frontendOrigin = loopbackHttpOrigin(process.env.INTENTSPACE_FRONTEND_ORIGI
 const backendOrigins = new Set([frontendOrigin,`http://127.0.0.1:${port}`,`http://localhost:${port}`]);
 const google=createGoogleCalendar({
   clientId:process.env.GOOGLE_CALENDAR_CLIENT_ID,clientSecret:process.env.GOOGLE_CALENDAR_CLIENT_SECRET,
-  redirectUri:frontendOrigin+'/oauth/google/callback'
+  redirectUri:frontendOrigin+'/oauth/google/callback',includeDescription:true
 });
 const handleOfficeRequest=createOfficeService({comfortSummary,equipmentData,replayData,workspace,
   proactiveGoogle:google,proactiveModelConfig:localApiConfig});

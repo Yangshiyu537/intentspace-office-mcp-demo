@@ -18,7 +18,7 @@ function eventTime(value) {
   return Date.parse(value?.dateTime ?? (value?.date ? value.date + 'T00:00:00+09:00' : ''));
 }
 
-export function normalizeGoogleCalendarEvents(date, items) {
+export function normalizeGoogleCalendarEvents(date, items, {includeDescription=false}={}) {
   const day = localDay(date);
   return items.flatMap(item => {
     if (!item?.id || item.status === 'cancelled') return [];
@@ -30,6 +30,8 @@ export function normalizeGoogleCalendarEvents(date, items) {
     const key = digest('google:' + item.id);
     const id = [key.slice(0,8),key.slice(8,12),'5'+key.slice(13,16),'8'+key.slice(17,20),key.slice(20,32)].join('-');
     const title = (item.summary?.trim() || '予定').slice(0,160);
+    const notes = includeDescription && typeof item.description === 'string'
+      ? item.description.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,1200) : '';
     const declaredPeople = title.match(/^\[(\d{1,3})(?:人| people)\](?=\s|$)/i);
     // A meeting can state its headcount before the organizer sends invitations.
     const people = guests.length && !item.attendeesOmitted
@@ -39,6 +41,7 @@ export function normalizeGoogleCalendarEvents(date, items) {
     return [{
       id, version:1, source_version:item.etag ?? '', status:'active', date,
       title,
+      ...(notes ? {notes} : {}),
       time:clock(Math.floor((start-day.start)/60000)),
       end_time:clock(Math.ceil((end-day.start)/60000)),
       people:people >= 1 && people <= 100 ? people : null,
@@ -77,7 +80,7 @@ export function encryptedGoogleStorage(storage,secret,workspaceId) {
 }
 
 // A storage adapter binds OAuth state and credentials to one Cloudflare workspace.
-export function createGoogleCalendar({clientId, clientSecret, redirectUri, fetchImpl=fetch, now=Date.now, storage}) {
+export function createGoogleCalendar({clientId, clientSecret, redirectUri, fetchImpl=fetch, now=Date.now, storage, includeDescription=false}) {
   const configured = Boolean(clientId && clientSecret);
   const saved=storage?.load()??{};
   let {pending,tokens,reauthorize=false,connectionVersion=0}=saved;
@@ -126,12 +129,13 @@ export function createGoogleCalendar({clientId, clientSecret, redirectUri, fetch
     signal?.throwIfAborted();
     return access;
   }
-  async function readDays(startDate,endDate,signal) {
+  async function readDays(startDate,endDate,signal,{includeDescription:withDescription=includeDescription}={}) {
     const first=localDay(startDate), last=localDay(endDate), items=[], version=connectionVersion;
     const url=new URL('https://www.googleapis.com/calendar/v3/calendars/primary/events');
     url.search=new URLSearchParams({
       timeMin:new Date(first.start).toISOString(),timeMax:new Date(last.end).toISOString(),
-      timeZone:'Asia/Tokyo',singleEvents:'true',maxResults:'250',fields
+      timeZone:'Asia/Tokyo',singleEvents:'true',maxResults:'250',
+      fields:withDescription ? fields.replace('summary,','summary,description,') : fields
     });
     const access=await accessToken(signal);
     const seenPages=new Set();
@@ -153,7 +157,7 @@ export function createGoogleCalendar({clientId, clientSecret, redirectUri, fetch
     const days=[];
     for(let start=first.start;start<last.end;start+=86400000){
       const date=new Date(start+9*3600000).toISOString().slice(0,10);
-      days.push(...normalizeGoogleCalendarEvents(date,items));
+      days.push(...normalizeGoogleCalendarEvents(date,items,{includeDescription:withDescription}));
     }
     return days;
   }
@@ -202,7 +206,7 @@ export function createGoogleCalendar({clientId, clientSecret, redirectUri, fetch
       return new Response(null,{status:303,headers:{Location:location,'Set-Cookie':clearCookie+secure,'Cache-Control':'no-store'}});
     },
     disconnect() { tokens = undefined; pending = undefined; reauthorize = false; connectionVersion++; persist(); },
-    readDay:(date,signal)=>readDays(date,date,signal),
+    readDay:(date,signal,options)=>readDays(date,date,signal,options),
     readDays
   };
 }

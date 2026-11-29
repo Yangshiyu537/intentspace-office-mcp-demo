@@ -3,7 +3,8 @@ import reservations from './demo-data/reservations.csv';
 import categories from './demo-data/reservations_classified_mapping.csv';
 import { createDataset } from './queries.js';
 import { handleCloudRequest, withCloudDemoAi } from './cloud-api.js';
-import { createDemoAiLedger, demoAiTokensUsed } from './llm.js';
+import { createDemoAiLedger, demoAiTokensUsed, readApiKey } from './llm.js';
+import { DEMO_AI_MODEL } from './session.js';
 import { DurableObject } from 'cloudflare:workers';
 import { handleStoredOfficeRequest } from './office-service.js';
 import { errorResponse } from './http-utils.js';
@@ -54,7 +55,10 @@ export class OfficeWorkspace extends DurableObject {
         if((load()?.version??0)!==expected)return false;
         this.ctx.storage.sql.exec('INSERT INTO workspace(id,version,body) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET version=excluded.version,body=excluded.body',expected+1,JSON.stringify(state));
         return true;
-      })},{withDemoHistory:true,proactiveGoogle:google,storedProactive:true});
+      })},{
+        withDemoHistory:true,proactiveGoogle:google,storedProactive:true,
+        proactiveModelConfig:()=>({key:readApiKey(authorized),model:DEMO_AI_MODEL})
+      });
       const tokens=demoAiTokensUsed(authorized);
       if(response.ok&&tokens!==undefined)response.headers.set('X-IntentSpace-Demo-Tokens',String(tokens));
       return response;

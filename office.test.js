@@ -3048,6 +3048,61 @@ test('入室デモ：自由なタイトルのGoogle日程を読み、変更に�
   assert.equal(modelCalls,8);
 });
 
+test('Google日程の自動更新：件名と説明から人数・設備を読み取り、ホームで確認して予約できる',async()=>{
+  const fakeKey='mock_openai_for_arrival_test_123';
+  const title='今天下午2点要跟4个人开会';
+  const description='需要带显示器的会议室';
+  let items=[], modelCalls=0;
+  const google={
+    status:()=>({configured:true,connected:true,reauthorize:false}),version:()=>1,
+    readDay:async date=>normalizeGoogleCalendarEvents(date,items,{includeDescription:true})
+  };
+  const {date,base,workspace,request,arrival,finished,selection}=arrivalHarness({google,
+    modelConfig:async()=>({key:fakeKey,model:'gpt-5.4'}),
+    calendarAgent:(client,key,input,options)=>runCalendarAgent(client,key,input,{...options,fetchImpl:async(_url,outbound)=>{
+      modelCalls++;
+      const data=JSON.parse(outbound.body);
+      const call=(name,args)=>Response.json({output:[{type:'function_call',call_id:name,name,arguments:JSON.stringify(args)}]});
+      if(data.tool_choice.name)return call(data.tool_choice.name,{date:input.date});
+      const outputs=Object.fromEntries(data.input.filter(item=>item.type==='function_call_output').map(item=>[item.call_id,JSON.parse(item.output).result]));
+      const [event]=outputs.get_calendar_events.events;
+      assert.equal(event.title,title);
+      assert.equal(event.notes,description);
+      assert.equal(event.people,null);
+      assert.equal(event.time,'15:00');
+      if(!outputs.recommend_calendar_event)return call('recommend_calendar_event',{
+        event_id:event.id,event_version:event.version,type:'meeting',people:5,features:['monitor'],unclear:[]
+      });
+      assert.equal(outputs.recommend_calendar_event.proposal.status,'proposed');
+      return Response.json({output:[{type:'message',content:[{type:'output_text',text:'Room checked.'}]}]});
+    }})
+  });
+  await arrival();
+  assert.equal((await finished()).cards.some(c=>c.kind==='meeting'),false);
+  assert.equal(modelCalls,0);
+  items=[{id:'natural-meeting',etag:'new',summary:title,description:'<b>'+description+'</b>',
+    start:{dateTime:date+'T15:00:00+09:00'},end:{dateTime:date+'T15:45:00+09:00'}}];
+  assert.equal((await request(base+'/check-calendar',{locale:'ja'})).status,202);
+  const ready=await finished();
+  assert.equal(ready.status,'ready',JSON.stringify(ready));
+  const room=ready.cards.find(c=>c.kind==='meeting');
+  assert.deepEqual([room.status,room.people,room.time,room.end_time],['proposed',5,'15:00','15:45']);
+  assert.ok(room.candidates.length);
+  assert.equal(workspace.snapshot().meetings.length,0);
+  const callsAfterChange=modelCalls;
+  assert.ok(callsAfterChange>0);
+  const unchanged=await request(base+'/check-calendar',{locale:'ja'});
+  assert.equal(unchanged.status,200);
+  assert.equal(unchanged.body.plan_id,ready.plan_id);
+  assert.equal(modelCalls,callsAfterChange);
+  const confirmed=await request(base+'/confirm',selection(ready,room));
+  assert.equal(confirmed.status,200,JSON.stringify(confirmed.body));
+  assert.equal(confirmed.body.booking.people,5);
+  assert.ok(confirmed.body.booking.request.features.includes('monitor'));
+  assert.equal(confirmed.body.booking.title,'Google Calendar');
+  assert.equal(workspace.snapshot().meetings.length,1);
+});
+
 test('Google日程の補足：元の日程を保ち、保存した条件で再提案と確認ができる',async()=>{
   const date='2026-11-24';
   const [original]=normalizeGoogleCalendarEvents(date,[{
@@ -3159,10 +3214,10 @@ test('Google Calendar OAuth：state と PKCE、バックグラウンド用更新
       end:{dateTime:'2026-11-24T02:00:00Z'},attendees:[{resource:true,responseStatus:'accepted'},{organizer:true},{}]},
     {id:'declined',start:{date},end:{date:'2026-11-25'},attendees:[{self:true,responseStatus:'declined'}]},
     {id:'free',transparency:'transparent',start:{date},end:{date:'2026-11-25'}},
-    {id:'uninvited',summary:'[4人] 次回発表の対面打ち合わせ',start:{dateTime:'2026-11-24T03:30:00Z'},
+    {id:'uninvited',summary:'[4人] 次回発表の対面打ち合わせ',description:'<p>モニター必須</p>',start:{dateTime:'2026-11-24T03:30:00Z'},
       end:{dateTime:'2026-11-24T04:00:00Z'}}
   ];
-  const google=createGoogleCalendar({clientId:'test_client',clientSecret:'test_secret',redirectUri:redirect,now:()=>time,
+  const google=createGoogleCalendar({clientId:'test_client',clientSecret:'test_secret',redirectUri:redirect,now:()=>time,includeDescription:true,
     fetchImpl:async(url,options)=>{
       calls++;
       if(String(url)==='https://oauth2.googleapis.com/token'){
@@ -3179,6 +3234,7 @@ test('Google Calendar OAuth：state と PKCE、バックグラウンド用更新
       assert.equal(url.searchParams.get('timeMin'),'2026-11-23T15:00:00.000Z');
       assert.equal(url.searchParams.get('timeMax'),'2026-11-24T15:00:00.000Z');
       assert.equal(url.searchParams.has('q'),false);
+      assert.match(url.searchParams.get('fields'),/\bdescription\b/);
       assert.equal(options.headers.Authorization,'Bearer refreshed_access');
       return url.searchParams.has('pageToken')?Response.json({items:events.slice(1)}):
         Response.json({items:events.slice(0,1),nextPageToken:'page_two'});
@@ -3199,6 +3255,7 @@ test('Google Calendar OAuth：state と PKCE、バックグラウンド用更新
   assert.deepEqual(result.map(event=>[event.time,event.end_time,event.blocking,event.room,event.people]),[
     ['00:00','24:00',false,false,null],['10:30','11:00',true,true,2],['12:30','13:00',true,false,4]
   ]);
+  assert.equal(result.at(-1).notes,'モニター必須');
   assert.equal(calls,4);
   google.disconnect();
   await assert.rejects(google.readDay(date),{message:'google_authorization'});

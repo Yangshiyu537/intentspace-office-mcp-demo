@@ -19,7 +19,8 @@ export function parseLocalApiConfig(values) {
   return {key,model};
 }
 const modelPaths=new Set(['/api/chat','/api/office/day-plan','/api/office/parse','/api/office/replan','/api/office/rebook','/api/office/improvements','/api/office/equipment/analyze',
-  '/api/office/calendar/review','/api/office/calendar/analyze','/api/office/data/chat']);
+  '/api/office/calendar/review','/api/office/calendar/analyze','/api/office/data/chat',
+  '/api/office/proactive/arrival','/api/office/proactive/refresh','/api/office/proactive/check-calendar']);
 export async function withLocalApiKey(request,loadKey) {
   const url=new URL(request.url);
   if(request.method!=='POST'||!modelPaths.has(url.pathname)||request.headers.get('x-intentspace-key-source')!=='local'||request.headers.has('authorization'))return request;
