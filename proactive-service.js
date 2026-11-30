@@ -423,7 +423,7 @@ export function createProactiveService({workspace, google, modelConfig, dataset,
       const input = analysisInput.safeParse(await readJson(request,500));
       if (!input.success) throw new HttpError(400,'arrival_invalid');
       const changed = await checkCalendar(input.data.locale,request.signal,googleAi,configFor(input.data.model));
-      return json(view(),changed ? 202 : 200);
+      return json(view(input.data.locale),changed ? 202 : 200);
     }
     if (url.pathname === prefix+'/refresh') {
       const input=analysisInput.safeParse(await readJson(request,500));
