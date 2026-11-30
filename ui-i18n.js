@@ -3,7 +3,7 @@ export const messages = {
     arrivalSeatReasons:{
       focus:'集中できる静かな席を選び',talk:'会話しやすいCONNECTの席を選び',
       cold:'寒さの報告が少ない席を優先し',hot:'暑さの報告が少ない席を優先し',
-      other:'前の候補とは別の席を選び',coldRemembered:'寒がり設定を反映し',hotRemembered:'暑がり設定を反映し'
+      other:'前の候補とは別の席を選び',coldRemembered:'寒がり設定を反映してい',hotRemembered:'暑がり設定を反映してい'
     },
     roomFacilities:'施設・設備',roomDisplayName:'会議室',roomSeatName:'作業席',roomCapacityUnit:'人まで',roomUnknownCapacity:'定員を確認中',
     roomFreeNow:'現在空き（模擬）',roomBookedToday:'現在空き・本日予約あり',roomUnknownStatus:'予約対象外',

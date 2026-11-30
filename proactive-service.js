@@ -6,7 +6,8 @@ import { calendarProposal } from './calendar-service.js';
 import { withMcpClient } from './mcp-client.js';
 import { readApiKey } from './llm.js';
 import { DEFAULT_MODEL, DEMO_AI_MODEL } from './session.js';
-import { activeArrivalReactions, applyArrivalReaction, arrivalReactionReason, arrivalReactions } from './arrival-reactions.js';
+import { activeArrivalReactions, applyArrivalReaction, arrivalReactionReason, arrivalReactions,
+  clearArrivalTemperature, isTemperatureReaction } from './arrival-reactions.js';
 
 const prefix = '/api/office/proactive';
 const localeInput=z.object({locale:z.enum(['ja','en']).default('ja')}).strict();
@@ -240,7 +241,8 @@ export function createProactiveService({workspace, google, modelConfig, dataset,
       const booking = snapshot.meetings.find(record => record.plan_id === run.planId && record.proposal_id === item.id && !record.deleted && record.status !== 'cancelled');
       if (item.kind === 'desk') {
         const reactions = item.reactions ?? [];
-        item = {...item,reactions,reason:arrivalReactionReason(reactions,locale ?? run.locale ?? 'ja')};
+        item = {...item,reactions,reason:arrivalReactionReason(reactions,locale ?? run.locale ?? 'ja',
+          {rememberedTemperature:item.remembered_temperature})};
       }
       return {...item,...(booking ? {status:'confirmed',booking:{id:booking.id,name:booking.name}} : {})};
     });
@@ -266,16 +268,18 @@ export function createProactiveService({workspace, google, modelConfig, dataset,
     const duration = Math.min(end-start,480);
     if (duration >= 15) {
       const title = locale === 'en' ? 'Individual workspace' : '個人作業席';
+      const temperature = workspace.arrivalTemperaturePreference();
       const activity = {
         type:'desk',title,date:run.date,time:clock(start),duration,people:1,window_start:null,window_end:null,
-        features:[],participants:[],existing_id:null,unclear:[]
+        features:temperature ? applyArrivalReaction([],temperature) : [],participants:[],existing_id:null,unclear:[]
       };
       const result = await allocateDayPlan(validateDayPlan({activities:[activity],questions:[]},run.date),
         snapshot.meetings,run.date,recommend,{notBefore:run});
       const proposal = result.proposals[0];
       const next = events.find(event => event.blocking && event.time === clock(start+duration));
       proposals.push(proposal);
-      cards.push(card(proposal,title,next ? {title:next.title,time:next.time} : null));
+      cards.push({...card(proposal,title,next ? {title:next.title,time:next.time} : null),
+        reactions:activeArrivalReactions(activity.features),remembered_temperature:Boolean(temperature)});
     }
     for (const event of pending) {
       const proposal = interpreted.get(event.id);
@@ -362,11 +366,15 @@ export function createProactiveService({workspace, google, modelConfig, dataset,
     if (selected.kind !== 'desk' || selected.status !== 'proposed') throw new HttpError(409,'arrival_reaction_unavailable');
     const plan = workspace.getPlan(input.plan_id);
     const previous = plan.proposals.find(item => item.id === selected.id);
-    if (!plan.arrival_origin || previous?.status !== 'proposed' || previous.request.kind !== 'desk')
+    if (!plan.arrival_origin || previous?.status !== 'proposed' || previous.request?.kind !== 'desk')
       throw new HttpError(409,'arrival_changed');
 
     const {time,duration} = previous.request;
-    const features = applyArrivalReaction(previous.activity.features,input.reaction);
+    const temperatureReaction = isTemperatureReaction(input.reaction);
+    // Selecting the active temperature reaction again clears the saved preference.
+    const clear = temperatureReaction && selected.reactions.includes(input.reaction);
+    const temperature = temperatureReaction ? (clear ? null : input.reaction) : workspace.arrivalTemperaturePreference();
+    const features = clear ? clearArrivalTemperature(previous.activity.features) : applyArrivalReaction(previous.activity.features,input.reaction);
     const activity = {...previous.activity,time,duration,features};
     const exclude = input.reaction === 'other' ? previous.candidates[0].id : null;
     const recommendAlternative = async (...args) => {
@@ -383,8 +391,9 @@ export function createProactiveService({workspace, google, modelConfig, dataset,
 
     const reactions = activeArrivalReactions(features);
     if (exclude) reactions.push('other');
-    const replacement = {...card(proposal,selected.title,selected.next_event),reactions};
-    workspace.replaceArrivalProposal(input.plan_id,selected.id,proposal);
+    const replacement = {...card(proposal,selected.title,selected.next_event),reactions,
+      remembered_temperature:!temperatureReaction && selected.remembered_temperature===true};
+    workspace.replaceArrivalProposal(input.plan_id,selected.id,proposal,temperature);
     run.cards = run.cards.map(item => item.id === selected.id ? replacement : item);
     if (stored) workspace.saveArrivalRun(run);
     return view(input.locale);

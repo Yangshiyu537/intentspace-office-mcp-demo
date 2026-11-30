@@ -6,7 +6,7 @@ import {randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {recommendOfficeRooms as recommendCurrentRooms,createOfficeService,officeRooms} from './office-service.js';
-import {historicalDemoReservations,createMeetingState} from './meeting-state.js';
+import {historicalDemoReservations,createHistoricalDemoState,createMeetingState} from './meeting-state.js';
 import {createSimulatedCalendar,runCalendarAgent} from './calendar-service.js';
 import {createGoogleCalendar,normalizeGoogleCalendarEvents} from './google-calendar.js';
 import {parseOfficeIntentWithGpt,parseDayPlanWithGpt,runOfficeImprovementAgent,withLocalApiKey,withDemoApiKey,readApiKey,createDemoAi,requestModel} from './llm.js';
@@ -2864,8 +2864,7 @@ test('建议设置状态：查看结果时收起设置，离开改善页清理�
   await ui.adminSection('live');assert.equal(ui.get('adminView').classList.contains('improvementReportReady'),false);assert.equal(ui.get('adminView').classList.contains('improvementSettingsOpen'),false);assert.equal(runs(),1);
 });
 
-function arrivalHarness({google=createGoogleCalendar({}),calendarAgent,modelConfig,dayParser,date='2026-11-24',now=()=>new Date(date+'T00:00:00Z'),initialReservations=[]}={}) {
-  const workspace=createMeetingState({rooms:officeRooms,now,initialReservations});
+function arrivalHarness({google=createGoogleCalendar({}),calendarAgent,modelConfig,dayParser,date='2026-11-24',now=()=>new Date(date+'T00:00:00Z'),initialReservations=[],workspace=createMeetingState({rooms:officeRooms,now,initialReservations})}={}) {
   const handler=createOfficeService({workspace,now,proactiveGoogle:google,proactiveModelConfig:modelConfig,calendarAgent,dayParser});
   const base='/api/office/proactive';
   async function request(path=base,body,headers={}) {
@@ -3000,6 +2999,45 @@ test('入室リアクション：CONNECTに空席がなければ元のカード�
   assert.deepEqual(workspace.getPlan(initial.plan_id),plan);
   assert.equal(workspace.currentRevision(),revision);
   assert.equal((await request(base+'/confirm',selection(initial))).status,200);
+});
+
+test('入室リアクション：寒がり・暑がり設定は再入室と保存状態に引き継ぎ、解除とデモリセットで消える',async()=>{
+  const local=arrivalHarness();
+  const {base,workspace}=local;
+  await local.arrival();
+  const initial=await local.finished();
+  const focus=(await local.request(base+'/react',reactionFor(initial,'focus'))).body;
+  const cold=(await local.request(base+'/react',reactionFor(focus,'cold'))).body;
+  assert.deepEqual(arrivalDesk(cold).reactions,['focus','cold']);
+  assert.equal(workspace.exportState().arrival_temperature_preference,'cold');
+  await local.arrival();
+  const again=await local.finished();
+  assert.deepEqual(arrivalDesk(again).reactions,['cold']);
+  assert.equal(arrivalDesk(again).reason,'Applied your saved preference to avoid cold.');
+  assert.deepEqual(workspace.getPlan(again.plan_id).proposals[0].request.features,['avoid_cold']);
+
+  const now=()=>new Date(local.date+'T00:00:00Z');
+  const restored=createHistoricalDemoState({rooms:officeRooms,now,previousSnapshot:workspace.snapshot()});
+  const {arrival,finished,request}=arrivalHarness({workspace:restored});
+  await arrival();
+  const resumed=await finished();
+  assert.deepEqual(arrivalDesk(resumed).reactions,['cold']);
+  assert.equal(arrivalDesk((await request(base+'?locale=ja')).body).reason,'寒がり設定を反映しています。');
+  const cleared=(await request(base+'/react',reactionFor(resumed,'cold'))).body;
+  assert.deepEqual(arrivalDesk(cleared).reactions,[]);
+  assert.notEqual(arrivalDesk(cleared).id,arrivalDesk(resumed).id);
+  assert.equal(restored.exportState().arrival_temperature_preference,null);
+  await arrival();
+  assert.deepEqual(arrivalDesk(await finished()).reactions,[]);
+
+  const hot=(await request(base+'/react',reactionFor(await finished(),'hot'))).body;
+  assert.deepEqual(arrivalDesk(hot).reactions,['hot']);
+  assert.equal(restored.exportState().arrival_temperature_preference,'hot');
+  const {instance_id,revision}=restored.snapshot();
+  assert.equal((await request('/api/office/workspace/demo/reset',{confirmed:true,instance_id,revision})).status,200);
+  assert.equal(restored.exportState().arrival_temperature_preference,null);
+  await arrival();
+  assert.deepEqual(arrivalDesk(await finished()).reactions,[]);
 });
 
 test('次の予定：平日は翌日、金曜は予定のある最初の週末か月曜を読み取り専用で表示',async()=>{
