@@ -1327,6 +1327,47 @@ test('公開Googleカレンダー：再読込、ワークスペース分離、�
   assert.ok(reads>=5);
 });
 
+test('公開入室リアクション：Cookieのワークスペース内で提案を置換し、再読込後も予約できる',async()=>{
+  const origin='https://demo.test',base='/api/office/proactive',workspaces=new Map();
+  const env={OFFICE_WORKSPACES:{getByName(id){
+    if(!workspaces.has(id))workspaces.set(id,memoryStorage());
+    return {async fetch(request){
+      try {
+        return await handleStoredOfficeRequest(request,workspaces.get(id),{
+          now:cloudNow,storedProactive:true,proactiveGoogle:createGoogleCalendar({}),
+          calendarAgent:()=>assert.fail('反応にAgentは不要')
+        });
+      } catch(error) {return errorResponse(error);}
+    }};
+  }}};
+  const call=(path,cookie,body)=>handleCloudRequest(new Request(origin+path,{
+    method:body===undefined?'GET':'POST',headers:{...(cookie?{Cookie:cookie}:{}),...(body===undefined?{}:{
+      Origin:origin,'Content-Type':'application/json'
+    })},body:body===undefined?undefined:JSON.stringify(body)
+  }),env,fixture);
+  const cookie=(await call(base)).headers.getSetCookie()[0].split(';')[0];
+  const other=(await call(base)).headers.getSetCookie()[0].split(';')[0];
+  const arrival=await call(base+'/arrival',cookie,{event_id:crypto.randomUUID(),employee_id:'A',direction:'enter',locale:'ja'});
+  const initial=await arrival.json(),desk=initial.cards.find(card=>card.kind==='desk');
+  const input={plan_id:initial.plan_id,proposal_id:desk.id,reaction:'talk'};
+  assert.equal((await call(base+'/react',other,input)).status,409);
+  const response=await call(base+'/react',cookie,input);
+  assert.equal(response.status,200);
+  const updated=await response.json(),seat=updated.cards.find(card=>card.kind==='desk');
+  assert.notEqual(seat.id,desk.id);
+  assert.deepEqual(seat.reactions,['talk']);
+  assert.ok(seat.candidates.length>0&&seat.candidates.every(candidate=>candidate.area==='connect'));
+  assert.deepEqual(await (await call(base,cookie)).json(),updated);
+  assert.equal((await call(base+'/react',cookie,input)).status,409);
+  const confirmed=await call(base+'/confirm',cookie,{
+    plan_id:updated.plan_id,proposal_id:seat.id,space_id:seat.candidates[0].id,confirmed:true
+  });
+  assert.equal(confirmed.status,200);
+  const {booking}=await confirmed.json();
+  assert.equal(booking.proposal_id,seat.id);
+  assert.equal(booking.space_id,seat.candidates[0].id);
+});
+
 test('クラウドルーティング：Cookieでブラウザーを隔離し、管理画面と共有、別Origin・未知資産を拒否',async()=>{
   const stores=new Map(),paths=[];
   const env={OFFICE_WORKSPACES:{getByName(name){

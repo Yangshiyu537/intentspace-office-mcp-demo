@@ -267,6 +267,14 @@ export function createMeetingState({rooms, now=()=>new Date(),persisted,initialR
     if(!plan||now().getTime()-plan.created>=30*60000){plans.delete(id);throw new HttpError(409,'plan_expired');}
     return structuredClone(plan);
   }
+  function replaceArrivalProposal(planId,previousId,proposal){
+    const plan=getPlan(planId);
+    const index=plan.proposals.findIndex(item=>item.id===previousId);
+    if(!plan.arrival_origin||index<0)throw new HttpError(409,'arrival_changed');
+    plan.proposals[index]=structuredClone(proposal);
+    plans.set(planId,plan);
+    revision++;
+  }
   async function confirm({plan_id,proposal_id,space_id,confirmed},recommend,today,{arrivalVerified=false,todayOnly=false}={}){
     if(confirmed!==true)throw new HttpError(400,'confirmation_required');
     const plan=getPlan(plan_id),proposal=plan.proposals.find(p=>p.id===proposal_id);
@@ -690,7 +698,7 @@ export function createMeetingState({rooms, now=()=>new Date(),persisted,initialR
   }
   return {snapshot,referenceDate,calendar,advanceClock,recordArrival,savePlan,getPlan,confirm,attend,joinableReservations,transition,queryReservations,previewClear,clearRecords,
     applyGoogleCalendarEdits,saveGoogleCalendarEdit,googleCalendarRevision:()=>googleCalendarRevision,
-    getArrivalRun:()=>structuredClone(arrivalRun),saveArrivalRun:run=>{arrivalRun=structuredClone(run);},
+    getArrivalRun:()=>structuredClone(arrivalRun),saveArrivalRun:run=>{arrivalRun=structuredClone(run);},replaceArrivalProposal,
     employeeCalendar:()=>employeeCalendar.snapshot(),changeCalendar(input,options){if(employeeCalendar.change(input,referenceDate(),options))revision++;return employeeCalendar.snapshot();},
     createCalendarExport:input=>employeeCalendar.createExport(input,referenceDate(),now().getTime()),
     getCalendarExport:id=>employeeCalendar.getExport(id,now().getTime()),
